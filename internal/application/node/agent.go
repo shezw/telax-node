@@ -64,6 +64,8 @@ type Agent struct {
 	client      *http.Client
 	NodeID      string
 	AccessToken string
+	wsConnected bool
+	lastErr     string
 }
 
 // NewAgent initializes a worker Agent with hardware probing, pack runner, and 16 MiB P2P seeder.
@@ -94,6 +96,29 @@ func NewAgent(cfg Config, seeder *p2p.Seeder) *Agent {
 		},
 		client: &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+// LiveStatus returns thread-safe runtime connection telemetry for the local Node GUI Console.
+func (a *Agent) LiveStatus() (hubURL, nodeID string, wsOnline bool, lastErr string, shareDir string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg.HubBaseURL, a.NodeID, a.wsConnected, a.lastErr, a.cfg.ShareDir
+}
+
+// Reconfigure updates Hub endpoint, credentials, display name, and shared directory dynamically from the GUI.
+func (a *Agent) Reconfigure(hubURL, nodeID, token, nodeName, shareDir string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cfg.HubBaseURL = hubURL
+	a.NodeID = nodeID
+	a.AccessToken = token
+	if nodeName != "" {
+		a.cfg.NodeName = nodeName
+	}
+	if shareDir != "" {
+		a.cfg.ShareDir = shareDir
+	}
+	a.lastErr = ""
 }
 
 // CurrentRegistration builds the node's live capability and GPU residency snapshot.
@@ -267,20 +292,44 @@ func (a *Agent) RunControlLoop(ctx context.Context) {
 }
 
 func (a *Agent) runSingleSession(ctx context.Context) error {
-	wsURL := normalizeHubURL(a.cfg.HubBaseURL) + "/api/v1/ws/node"
+	a.mu.Lock()
+	hubBase := a.cfg.HubBaseURL
+	tok := a.AccessToken
+	a.mu.Unlock()
+	if strings.TrimSpace(hubBase) == "" {
+		time.Sleep(1 * time.Second)
+		return nil
+	}
+	wsURL := normalizeHubURL(hubBase) + "/api/v1/ws/node"
 	headers := map[string]string{}
-	if a.AccessToken != "" {
-		headers["Authorization"] = "Bearer " + a.AccessToken
+	if tok != "" {
+		headers["Authorization"] = "Bearer " + tok
 	}
 	conn, err := ws.Dial(ctx, wsURL, headers)
 	if err != nil {
+		a.mu.Lock()
+		a.wsConnected = false
+		a.lastErr = err.Error()
+		a.mu.Unlock()
 		return err
 	}
-	defer conn.Close()
+	defer func() {
+		conn.Close()
+		a.mu.Lock()
+		a.wsConnected = false
+		a.mu.Unlock()
+	}()
 
 	if err := sendWSFrame(conn, protocol.WSNodeHello, a.CurrentRegistration()); err != nil {
+		a.mu.Lock()
+		a.lastErr = err.Error()
+		a.mu.Unlock()
 		return err
 	}
+	a.mu.Lock()
+	a.wsConnected = true
+	a.lastErr = ""
+	a.mu.Unlock()
 
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

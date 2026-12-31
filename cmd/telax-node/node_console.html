@@ -1,0 +1,385 @@
+<!--
+    telax-node
+    cmd/telax-node/node_console.html    2026-12-31
+    @link    : https://github.com/shezw/telax-node
+    @author  : shezw
+    @email   : hello@shezw.com
+-->
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TelaX Node // 算力与 P2P 节点图形控制台</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080a0e;
+      --panel: #10141c;
+      --card: #151b26;
+      --border: #283142;
+      --text: #eef2f8;
+      --dim: #94a3b8;
+      --muted: #64748b;
+      --accent: #38bdf8;
+      --volt: #c4f82a;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 0; background: var(--bg); color: var(--text);
+      font-family: var(--font-ui); font-size: 13px; min-height: 100vh; display: flex; flex-direction: column;
+    }
+    .hdr {
+      height: 58px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-family: var(--font-mono); font-weight: 800; }
+    .badge-n {
+      width: 30px; height: 30px; border-radius: 4px; background: var(--accent); color: #06101a;
+      display: grid; place-items: center; font-size: 15px; font-weight: 900;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
+      font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      background: rgba(34,197,94,0.14); border: 1px solid rgba(34,197,94,0.42); color: #4ade80;
+    }
+    .pill.wait { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.45); color: #fbbf24; }
+    .dot { width: 7px; height: 7px; border-radius: 99px; background: currentColor; }
+    .wrap {
+      max-width: 1020px; width: 100%; margin: 0 auto; padding: 18px 20px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 16px; flex: 1;
+    }
+    @media (max-width: 820px) { .wrap { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-h {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 800; color: var(--accent);
+      padding-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    .sub-box { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+    .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .kv-k { font-size: 10.5px; color: var(--muted); font-family: var(--font-mono); }
+    .kv-v { font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); margin-top: 3px; color: var(--text); }
+    .inp {
+      width: 100%; height: 34px; padding: 0 10px; border-radius: 5px; border: 1px solid var(--border);
+      background: #0b0e14; color: var(--text); font-family: var(--font-mono); font-size: 12.5px;
+    }
+    .inp:focus { outline: none; border-color: var(--accent); }
+    .btn {
+      height: 34px; padding: 0 13px; border-radius: 5px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); font-family: var(--font-mono); font-size: 12px;
+      font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-pri { background: var(--volt); border-color: var(--volt); color: #080a0e; font-weight: 800; }
+    .chip {
+      padding: 4px 9px; border-radius: 4px; border: 1px solid var(--accent); background: rgba(56,189,248,0.12);
+      color: var(--accent); font-family: var(--font-mono); font-size: 11px; cursor: pointer;
+    }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; padding: 9px 14px; border-radius: 6px;
+      background: var(--volt); color: #080a0e; font-family: var(--font-mono); font-size: 12px;
+      font-weight: 800; display: none; box-shadow: 0 10px 28px rgba(0,0,0,0.5);
+    }
+  </style>
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <div class="badge-n">N</div>
+      <div>
+        <div>TELAX NODE // 本机算力与局域网 P2P 节点控制台</div>
+        <div style="font-size:10.5px;color:var(--muted);font-weight:500;" id="hdrSub">正在执行本机算力自检...</div>
+      </div>
+    </div>
+    <span class="pill wait" id="connPill"><span class="dot"></span><span id="connTxt">自检中...</span></span>
+  </header>
+
+  <main class="wrap">
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <section class="card">
+        <div class="card-h">
+          <span>01 // 本机算力与运行自检（确认节点可用性）</span>
+          <span style="color:#4ade80;">● ENGINE READY</span>
+        </div>
+
+        <div class="kv-grid">
+          <div class="sub-box">
+            <div class="kv-k">节点守护进程</div>
+            <div class="kv-v" id="stDaemon" style="color:#4ade80;">运行中</div>
+          </div>
+          <div class="sub-box">
+            <div class="kv-k">系统与架构</div>
+            <div class="kv-v" id="stArch">--</div>
+          </div>
+          <div class="sub-box" style="grid-column: 1 / -1;">
+            <div class="kv-k">检测到的 GPU / 算力后端与可用显存</div>
+            <div class="kv-v" id="stGpu" style="color:var(--volt);">探测中...</div>
+          </div>
+          <div class="sub-box">
+            <div class="kv-k">媒体处理引擎 (FFmpeg)</div>
+            <div class="kv-v" id="stFfmpeg">--</div>
+          </div>
+          <div class="sub-box">
+            <div class="kv-k">局域网 P2P 做种端口</div>
+            <div class="kv-v" id="stP2p">--</div>
+          </div>
+        </div>
+
+        <div class="sub-box" id="liveConnBox" style="font-size:12px;line-height:1.6;color:var(--dim);">
+          正在读取主机连接状态...
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-h">
+          <span>02 // 开机自动启动（后台静默常驻 · 免命令行）</span>
+          <span id="autoBadge" style="color:var(--dim);">--</span>
+        </div>
+        <div class="sub-box" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div style="min-width:0;">
+            <div style="font-weight:700;color:var(--text);">开机 / 登录时自动在后台启动此算力节点并重连主机</div>
+            <div style="font-size:11px;color:var(--muted);font-family:var(--font-mono);margin-top:4px;word-break:break-all;" id="autoPath">--</div>
+          </div>
+          <button class="btn btn-pri" id="btnToggleAuto" type="button" style="min-width:118px;">开启开机自启</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-h">
+        <span>03 // 连接并配对工作室主机 (TelaX Hub)</span>
+        <button class="btn" id="btnScanLan" type="button" style="height:26px;font-size:11px;">↻ 扫描局域网主机</button>
+      </div>
+
+      <div id="lanFoundBox" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+
+      <div>
+        <div class="kv-k" style="margin-bottom:5px;">快捷粘贴：支持直接粘贴主机复制的完整配对链接（自动拆分主机 IP 与 6 位口令）</div>
+        <div style="display:flex;gap:6px;">
+          <input class="inp" id="inpQuickPaste" placeholder="粘贴 https://.../join?h=...&p=... 或 telax-pair://..." />
+          <button class="btn" id="btnReadClip" type="button">读取剪贴板</button>
+        </div>
+      </div>
+
+      <div class="kv-grid">
+        <div>
+          <div class="kv-k" style="margin-bottom:5px;">主机地址 (IP:端口，默认 :8798)</div>
+          <input class="inp" id="inpHubAddr" placeholder="127.0.0.1:8798 或 192.168.100.10:8798" />
+        </div>
+        <div>
+          <div class="kv-k" style="margin-bottom:5px;">6 位数字配对口令</div>
+          <input class="inp" id="inpPin" placeholder="例如 482915" maxlength="10" style="color:var(--volt);font-weight:800;letter-spacing:2px;" />
+        </div>
+      </div>
+
+      <div class="kv-grid">
+        <div>
+          <div class="kv-k" style="margin-bottom:5px;">本机节点显示名称</div>
+          <input class="inp" id="inpNodeName" />
+        </div>
+        <div>
+          <div class="kv-k" style="margin-bottom:5px;">P2P 共享模型/素材目录</div>
+          <input class="inp" id="inpShareDir" />
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:4px;">
+        <button class="btn btn-pri" id="btnPairNow" type="button" style="flex:1;height:38px;font-size:13px;">立即配对并接入集群</button>
+        <button class="btn" id="btnUnpair" type="button" style="height:38px;display:none;">断开/换绑主机</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toastEl"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let autoEnabled = false;
+    let initializedInputs = false;
+
+    function toast(msg) {
+      const el = $("toastEl");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    async function api(path, opts) {
+      const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+      const j = await r.json();
+      if (j.code !== "OK") throw new Error(j.msg || "请求失败");
+      return j.data;
+    }
+
+    function tryParseInviteLink(raw) {
+      const s = (raw || "").trim();
+      if (!s) return false;
+      try {
+        const u = new URL(s.replace(/^telax-pair:\/\//i, "https://telax.local/"));
+        const h = (u.searchParams.get("h") || "").split(",")[0].trim();
+        const p = (u.searchParams.get("p") || "").replace(/\D/g, "");
+        if (h) $("inpHubAddr").value = h;
+        if (p) $("inpPin").value = p;
+        if (h || p) {
+          toast("已自动提取主机地址与 6 位口令");
+          return true;
+        }
+      } catch (_) {}
+      if (/^\d{3}[-\s]?\d{3}$/.test(s)) {
+        $("inpPin").value = s.replace(/\D/g, "");
+        toast("已填入 6 位配对口令");
+        return true;
+      }
+      return false;
+    }
+
+    async function refreshNodeStatus() {
+      try {
+        const st = await api("/api/v1/node/status");
+        $("hdrSub").textContent = "节点名: " + st.node_name + " · PID " + st.pid + " · 本地管理端口 127.0.0.1:8791";
+        $("stDaemon").textContent = "运行中 (PID " + st.pid + ")";
+        $("stArch").textContent = st.os + " / " + st.arch;
+        $("stFfmpeg").textContent = st.ffmpeg_ready ? "● FFmpeg 已就绪" : "内置轻量回退模式";
+        $("stFfmpeg").style.color = st.ffmpeg_ready ? "#4ade80" : "#fbbf24";
+        $("stP2p").textContent = st.p2p_endpoint;
+
+        if (st.gpus && st.gpus.length) {
+          $("stGpu").textContent = st.gpus.map((g) =>
+            g.name + " [" + (g.backend || "gpu").toUpperCase() + "] · 可用 " + (g.vram_free_mb/1024).toFixed(1) + " / " + (g.vram_total_mb/1024).toFixed(1) + " GB"
+          ).join(" | ");
+        }
+
+        if (!initializedInputs) {
+          initializedInputs = true;
+          $("inpNodeName").value = st.node_name || "";
+          $("inpShareDir").value = st.share_dir || "";
+          if (st.hub_base_url) $("inpHubAddr").value = st.hub_base_url.replace(/^https?:\/\//, "");
+        }
+
+        const pill = $("connPill");
+        if (st.paired && st.ws_connected) {
+          pill.className = "pill";
+          $("connTxt").textContent = "已连接主机 · WS 在线";
+          $("btnUnpair").style.display = "inline-flex";
+          $("liveConnBox").innerHTML = '<strong style="color:#4ade80;">● 已成功接入工作室集群</strong><br/>主机地址: <code>' + st.hub_base_url + '</code> · 节点 ID: <code>' + st.device_id + '</code><br/>共享目录: <code>' + st.share_dir + '</code>（已广播 <strong>' + (st.shared_blobs || 0) + '</strong> 个 P2P 文件块）';
+        } else if (st.paired) {
+          pill.className = "pill wait";
+          $("connTxt").textContent = "已配对 · 正在重连主机";
+          $("btnUnpair").style.display = "inline-flex";
+          $("liveConnBox").innerHTML = '<strong style="color:#fbbf24;">● 已保存配对凭证，正在连接主机 ' + st.hub_base_url + '...</strong><br/>' + (st.last_error ? ("最近连接提示: " + st.last_error) : "请确认主机 TelaX Hub 正在运行。");
+        } else {
+          pill.className = "pill wait";
+          $("connTxt").textContent = "本机就绪 · 待配对主机";
+          $("btnUnpair").style.display = "none";
+          $("liveConnBox").innerHTML = "本机算力引擎与 P2P 服务均已正常启动！请在右侧选择局域网主机并输入 6 位口令完成首次配对。";
+        }
+
+        if (st.autostart) {
+          autoEnabled = !!st.autostart.enabled;
+          $("autoBadge").textContent = autoEnabled ? ("● 已开启 (" + st.autostart.mechanism + ")") : "未开启";
+          $("autoBadge").style.color = autoEnabled ? "#4ade80" : "#94a3b8";
+          $("autoPath").textContent = st.autostart.mechanism + " -> " + st.autostart.config_path;
+          $("btnToggleAuto").textContent = autoEnabled ? "关闭开机自启" : "开启开机自启";
+          $("btnToggleAuto").className = autoEnabled ? "btn" : "btn btn-pri";
+        }
+      } catch (_) {}
+    }
+
+    async function scanLanHubs() {
+      $("lanFoundBox").innerHTML = '<span style="font-size:11px;color:var(--muted);">正在探测本机 :8798 与局域网主机...</span>';
+      try {
+        const list = await api("/api/v1/node/discover");
+        if (!list || !list.length) {
+          $("lanFoundBox").innerHTML = '<span style="font-size:11px;color:var(--muted);">暂未发现局域网广播主机，可直接手填主机 IP:8798</span>';
+          return;
+        }
+        $("lanFoundBox").innerHTML = list.map((h) =>
+          '<button class="chip" type="button" data-ep="' + h.endpoint + '">● 发现主机: ' + h.hub_name + ' (' + h.endpoint + ') — 点击选用</button>'
+        ).join("");
+        $("lanFoundBox").querySelectorAll("[data-ep]").forEach((b) => {
+          b.onclick = () => {
+            $("inpHubAddr").value = b.dataset.ep;
+            toast("已选用主机 " + b.dataset.ep);
+          };
+        });
+        if (!$("inpHubAddr").value && list[0]) {
+          $("inpHubAddr").value = list[0].endpoint;
+        }
+      } catch (_) {}
+    }
+
+    $("inpQuickPaste").oninput = () => tryParseInviteLink($("inpQuickPaste").value);
+    $("btnReadClip").onclick = async () => {
+      try {
+        const t = await navigator.clipboard.readText();
+        $("inpQuickPaste").value = t;
+        if (!tryParseInviteLink(t)) toast("剪贴板中未识别到配对链接或 6 位口令");
+      } catch (_) { toast("请直接按 Cmd+V / Ctrl+V 粘贴到左侧输入框"); }
+    };
+    $("btnScanLan").onclick = scanLanHubs;
+
+    $("btnPairNow").onclick = async () => {
+      const hub = $("inpHubAddr").value.trim();
+      const pin = $("inpPin").value.replace(/\D/g, "");
+      const pairUrl = $("inpQuickPaste").value.trim();
+      if ((!hub || pin.length !== 6) && !pairUrl) {
+        toast("请填写主机地址与 6 位数字口令（或粘贴完整配对链接）");
+        return;
+      }
+      $("btnPairNow").textContent = "正在配对接入...";
+      try {
+        const res = await api("/api/v1/node/pair", {
+          method: "POST",
+          body: JSON.stringify({
+            hub: hub,
+            pin: pin,
+            pair_url: pairUrl,
+            node_name: $("inpNodeName").value.trim(),
+            share_dir: $("inpShareDir").value.trim()
+          })
+        });
+        toast("配对成功！已接入 " + res.hub_name);
+        $("inpPin").value = "";
+        $("inpQuickPaste").value = "";
+        await refreshNodeStatus();
+      } catch (e) {
+        toast("配对失败: " + e.message);
+      } finally {
+        $("btnPairNow").textContent = "立即配对并接入集群";
+      }
+    };
+
+    $("btnUnpair").onclick = async () => {
+      await api("/api/v1/node/unpair", { method: "POST", body: "{}" });
+      toast("已断开当前主机绑定");
+      await refreshNodeStatus();
+    };
+
+    $("btnToggleAuto").onclick = async () => {
+      try {
+        const next = !autoEnabled;
+        await api("/api/v1/node/autostart", {
+          method: "POST",
+          body: JSON.stringify({ enabled: next })
+        });
+        await refreshNodeStatus();
+        toast(next ? "已开启开机自启" : "已关闭开机自启");
+      } catch (e) { toast(e.message); }
+    };
+
+    refreshNodeStatus();
+    scanLanHubs();
+    setInterval(refreshNodeStatus, 2500);
+  </script>
+</body>
+</html>
