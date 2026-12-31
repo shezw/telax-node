@@ -47,11 +47,12 @@ func main() {
 	pin := fs.String("pin", "", "6-digit pairing PIN (if not using --pair-url)")
 	fp := fs.String("fp", "", "Optional Hub TLS thumbprint")
 	name := fs.String("name", hostnameOrDefault(), "Display name for this worker node")
+	workDir := fs.String("work-dir", "./telax_node_work", "Node working directory for outputs and WebP derivatives")
 	p2pListen := fs.String("p2p-addr", "0.0.0.0:8790", "Local P2P Range seeder listen address")
-	p2pPublic := fs.String("p2p-url", "", "Advertised LAN P2P base URL (e.g. http://192.168.100.96:8790)")
-	shareDir := fs.String("share-dir", "", "Optional directory of models/packs shared via LAN P2P")
+	p2pPublic := fs.String("p2p-url", "", "Advertised LAN P2P base URL (e.g. http://127.0.0.1:8790)")
+	shareDir := fs.String("share-dir", "", "Optional directory of models/media shared via LAN P2P")
 	quotaGB := fs.Int64("share-quota-gb", 512, "Maximum shared P2P disk quota in GiB")
-	caps := fs.String("caps", "tela_h3_video,tela_h3_image,mesh3d_hy3d,moss_tts", "Comma-separated capability tags")
+	caps := fs.String("caps", "tela_h3_video,tela_h3_image,mesh3d_hy3d,moss_tts,video_merge,lmstudio_llm", "Comma-separated capability tags")
 	_ = fs.Parse(args)
 
 	targetHub := *hubAddr
@@ -72,12 +73,17 @@ func main() {
 		os.Exit(2)
 	}
 	if *p2pPublic == "" {
-		*p2pPublic = "http://127.0.0.1:8790"
+		_, port, ok := strings.Cut(*p2pListen, ":")
+		if !ok || port == "" {
+			port = "8790"
+		}
+		*p2pPublic = "http://127.0.0.1:" + port
 	}
 
 	seeder := p2p.NewSeeder(cas.DefaultChunkSize)
 	agent := node.NewAgent(node.Config{
 		NodeName:       *name,
+		WorkDir:        *workDir,
 		HubBaseURL:     targetHub,
 		P2PPublicURL:   *p2pPublic,
 		ShareDir:       *shareDir,
@@ -100,14 +106,16 @@ func main() {
 		} else {
 			fmt.Printf("Announced %d shared P2P blobs from %s\n", n, *shareDir)
 		}
+		agent.StartShareWatcher(ctx)
 	}
+	go agent.RunControlLoop(ctx)
 
 	srv := &http.Server{
 		Addr:              *p2pListen,
 		Handler:           seeder,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Printf("TelaX Node P2P Range seeder listening on %s\n", *p2pListen)
+	fmt.Printf("TelaX Node P2P Range seeder listening on %s (%s)\n", *p2pListen, *p2pPublic)
 	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintf(os.Stderr, "p2p seeder stopped: %v\n", err)
 		os.Exit(1)

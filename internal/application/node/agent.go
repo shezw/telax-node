@@ -12,7 +12,7 @@
    @email   : hello@shezw.com
 */
 
-// Package node coordinates pairing with TelaX Hub, capability reporting, and P2P model synchronization.
+// Package node coordinates pairing with TelaX Hub, duplex WebSocket job execution, L2 derivatives, and P2P seeding.
 package node
 
 import (
@@ -21,69 +21,115 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/shezw/telax-node/internal/domain/worker"
+	"github.com/shezw/telax-node/internal/infrastructure/hardware"
+	"github.com/shezw/telax-node/internal/infrastructure/media"
 	"github.com/shezw/telax-node/internal/infrastructure/p2p"
+	"github.com/shezw/telax-node/internal/infrastructure/packs"
+	"github.com/shezw/telax-node/internal/infrastructure/watcher"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/platform"
 	"github.com/shezw/telax-proto/protocol"
+	"github.com/shezw/telax-proto/ws"
 )
 
 // Config holds startup settings for a telax-node worker daemon.
 type Config struct {
 	NodeName       string
+	WorkDir        string
 	HubBaseURL     string
 	P2PPublicURL   string
 	ShareDir       string
 	SeedingQuotaGB int64
 	Capabilities   []string
+	InstalledPacks []string
 	GPUs           []protocol.GPUDevice
+	TelaBinary     string
 }
 
-// Agent manages Hub communication and local P2P seeding for one compute device.
+// Agent manages Hub communication, per-GPU VRAM slots, pack execution, and local P2P seeding.
 type Agent struct {
+	mu          sync.Mutex
+	execMu      sync.Mutex
 	cfg         Config
 	seeder      *p2p.Seeder
+	runner      *packs.Runner
+	slot        worker.GPUSlot
 	client      *http.Client
 	NodeID      string
 	AccessToken string
 }
 
-// NewAgent initializes a worker Agent with an attached 16 MiB P2P seeder.
+// NewAgent initializes a worker Agent with hardware probing, pack runner, and 16 MiB P2P seeder.
 func NewAgent(cfg Config, seeder *p2p.Seeder) *Agent {
 	if len(cfg.Capabilities) == 0 {
-		cfg.Capabilities = []string{"tela_h3_video", "tela_h3_image"}
+		cfg.Capabilities = []string{"tela_h3_video", "tela_h3_image", "mesh3d_hy3d", "moss_tts", "video_merge", "lmstudio_llm"}
 	}
+	if len(cfg.InstalledPacks) == 0 {
+		cfg.InstalledPacks = []string{"h3-core", "mesh3d-blender", "video-merge"}
+	}
+	if len(cfg.GPUs) == 0 {
+		cfg.GPUs = hardware.ProbeGPUs(context.Background())
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = "./telax_node_work"
+	}
+	g0 := cfg.GPUs[0]
 	return &Agent{
 		cfg:    cfg,
 		seeder: seeder,
-		client: &http.Client{Timeout: 20 * time.Second},
+		runner: packs.NewRunner(cfg.WorkDir, cfg.TelaBinary),
+		slot: worker.GPUSlot{
+			Index:          g0.Index,
+			Name:           g0.Name,
+			VRAMTotalMB:    g0.VRAMTotalMB,
+			VRAMFreeMB:     g0.VRAMFreeMB,
+			ResidentEngine: worker.EngineIdle,
+		},
+		client: &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+// CurrentRegistration builds the node's live capability and GPU residency snapshot.
+func (a *Agent) CurrentRegistration() protocol.NodeRegistration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	osName, archName := platform.NormalizeGoRuntime(runtime.GOOS, runtime.GOARCH)
+	gpus := make([]protocol.GPUDevice, len(a.cfg.GPUs))
+	copy(gpus, a.cfg.GPUs)
+	if len(gpus) > 0 {
+		gpus[0].ActiveEngine = string(a.slot.ResidentEngine)
+		gpus[0].VRAMFreeMB = a.slot.VRAMFreeMB
+	}
+	return protocol.NodeRegistration{
+		NodeID:         a.NodeID,
+		Name:           a.cfg.NodeName,
+		OS:             osName,
+		Arch:           archName,
+		P2PEndpoint:    a.cfg.P2PPublicURL,
+		SeedingEnabled: true,
+		SeedingQuotaGB: a.cfg.SeedingQuotaGB,
+		Capabilities:   append([]string(nil), a.cfg.Capabilities...),
+		InstalledPacks: append([]string(nil), a.cfg.InstalledPacks...),
+		GPUs:           gpus,
 	}
 }
 
 // PairWithPIN exchanges a 6-digit invite PIN with TelaX Hub and registers this node's capabilities.
 func (a *Agent) PairWithPIN(ctx context.Context, pin string, certThumbprint string) (protocol.PairExchangeResponse, error) {
-	osName, archName := platform.NormalizeGoRuntime(runtime.GOOS, runtime.GOARCH)
-	reg := protocol.NodeRegistration{
-		Name:           a.cfg.NodeName,
-		OS:             osName,
-		Arch:           archName,
-		P2PEndpoint:    a.cfg.P2PPublicURL,
-		SeedingEnabled: a.cfg.ShareDir != "",
-		SeedingQuotaGB: a.cfg.SeedingQuotaGB,
-		Capabilities:   a.cfg.Capabilities,
-		GPUs:           a.cfg.GPUs,
-	}
+	reg := a.CurrentRegistration()
 	reqBody := protocol.PairExchangeRequest{
 		PIN:            pin,
 		Role:           string(platform.RoleNode),
 		DeviceName:     a.cfg.NodeName,
-		OS:             osName,
-		Arch:           archName,
+		OS:             reg.OS,
+		Arch:           reg.Arch,
 		CertThumbprint: certThumbprint,
 		NodeSpec:       &reg,
 	}
@@ -91,44 +137,93 @@ func (a *Agent) PairWithPIN(ctx context.Context, pin string, certThumbprint stri
 	if err := a.postJSON(ctx, "/api/v1/pairing/exchange", reqBody, &resp); err != nil {
 		return protocol.PairExchangeResponse{}, err
 	}
+	a.mu.Lock()
 	a.NodeID = resp.DeviceID
 	a.AccessToken = resp.AccessToken
+	a.mu.Unlock()
 	return resp, nil
 }
 
-// ScanAndAnnounceShares indexes all regular files in ShareDir and announces their manifests to Hub's P2P tracker.
+// ScanAndAnnounceShares indexes files in ShareDir (generating L2 WebP derivatives for media) and announces them to Hub.
 func (a *Agent) ScanAndAnnounceShares(ctx context.Context) (int, error) {
 	if a.cfg.ShareDir == "" {
 		return 0, nil
 	}
-	entries, err := os.ReadDir(a.cfg.ShareDir)
-	if err != nil {
-		return 0, errs.Wrap(errs.CodeNotFound, "read share directory", err)
-	}
 	count := 0
-	for _, de := range entries {
-		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
-			continue
+	w := watcher.New(a.cfg.ShareDir, 5*time.Second)
+	err := w.ScanOnce(ctx, func(c context.Context, fullPath string) {
+		if a.indexAndAnnounceSingleFile(c, fullPath) == nil {
+			count++
 		}
-		full := filepath.Join(a.cfg.ShareDir, de.Name())
-		se, err := a.seeder.IndexFile(full, "model")
-		if err != nil {
-			return count, err
-		}
-		ann := protocol.BlobAnnounceRequest{
-			NodeID:      a.NodeID,
-			Kind:        se.Kind,
-			LogicalName: se.LogicalName,
-			P2PEndpoint: a.cfg.P2PPublicURL,
-			Manifest:    se.Manifest,
-		}
-		var ack map[string]any
-		if err := a.postJSON(ctx, "/api/v1/p2p/announce", ann, &ack); err != nil {
-			return count, err
-		}
-		count++
+	})
+	return count, err
+}
+
+// StartShareWatcher runs continuous incremental FSWatcher monitoring on ShareDir.
+func (a *Agent) StartShareWatcher(ctx context.Context) {
+	if a.cfg.ShareDir == "" {
+		return
 	}
-	return count, nil
+	w := watcher.New(a.cfg.ShareDir, 4*time.Second)
+	go w.Run(ctx, func(c context.Context, fullPath string) {
+		_ = a.indexAndAnnounceSingleFile(c, fullPath)
+	})
+}
+
+func (a *Agent) indexAndAnnounceSingleFile(ctx context.Context, fullPath string) error {
+	ext := strings.ToLower(filepath.Ext(fullPath))
+	kind := "model"
+	if ext == ".mp4" || ext == ".mov" || ext == ".png" || ext == ".jpg" || ext == ".webp" || ext == ".glb" || ext == ".wav" {
+		kind = "media"
+	}
+	se, err := a.seeder.IndexFile(fullPath, kind)
+	if err != nil {
+		return err
+	}
+	var ack map[string]any
+	if err := a.postJSON(ctx, "/api/v1/p2p/announce", protocol.BlobAnnounceRequest{
+		NodeID:      a.NodeID,
+		Kind:        se.Kind,
+		LogicalName: se.LogicalName,
+		P2PEndpoint: a.cfg.P2PPublicURL,
+		Manifest:    se.Manifest,
+	}, &ack); err != nil {
+		return err
+	}
+	if kind == "media" {
+		derivDir := filepath.Join(a.cfg.WorkDir, "derivatives")
+		bundle, err := media.BuildDerivatives(ctx, fullPath, derivDir)
+		if err == nil {
+			var thumbSHA, scrubSHA string
+			if bundle.ThumbPath != "" {
+				if tse, err := a.seeder.IndexFile(bundle.ThumbPath, "thumb"); err == nil {
+					_ = a.postJSON(ctx, "/api/v1/p2p/announce", protocol.BlobAnnounceRequest{
+						NodeID: a.NodeID, Kind: "thumb", LogicalName: tse.LogicalName, P2PEndpoint: a.cfg.P2PPublicURL, Manifest: tse.Manifest,
+					}, &ack)
+					thumbSHA = tse.Manifest.BlobSHA256
+				}
+			}
+			if bundle.ScrubPath != "" {
+				if sse, err := a.seeder.IndexFile(bundle.ScrubPath, "scrub"); err == nil {
+					_ = a.postJSON(ctx, "/api/v1/p2p/announce", protocol.BlobAnnounceRequest{
+						NodeID: a.NodeID, Kind: "scrub", LogicalName: sse.LogicalName, P2PEndpoint: a.cfg.P2PPublicURL, Manifest: sse.Manifest,
+					}, &ack)
+					scrubSHA = sse.Manifest.BlobSHA256
+				}
+			}
+			var savedAsset protocol.AssetRecord
+			_ = a.postJSON(ctx, "/api/v1/assets", protocol.AssetRecord{
+				ProjectID:      "proj_default",
+				Name:           se.LogicalName,
+				ExecutedNodeID: a.NodeID,
+				BlobSHA256:     se.Manifest.BlobSHA256,
+				ThumbSHA256:    thumbSHA,
+				ScrubSHA256:    scrubSHA,
+				Meta:           bundle.Meta,
+			}, &savedAsset)
+		}
+	}
+	return nil
 }
 
 // FetchSharedBlob queries Hub for online peer seeders, pulls 16 MiB chunks concurrently, and becomes a new seeder.
@@ -154,6 +249,180 @@ func (a *Agent) FetchSharedBlob(ctx context.Context, sha256Hex, destDir string) 
 		}
 	}
 	return destPath, nil
+}
+
+// RunControlLoop maintains a persistent WebSocket session to /api/v1/ws/node, executing jobs and streaming telemetry.
+func (a *Agent) RunControlLoop(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = a.runSingleSession(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+}
+
+func (a *Agent) runSingleSession(ctx context.Context) error {
+	wsURL := normalizeHubURL(a.cfg.HubBaseURL) + "/api/v1/ws/node"
+	headers := map[string]string{}
+	if a.AccessToken != "" {
+		headers["Authorization"] = "Bearer " + a.AccessToken
+	}
+	conn, err := ws.Dial(ctx, wsURL, headers)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := sendWSFrame(conn, protocol.WSNodeHello, a.CurrentRegistration()); err != nil {
+		return err
+	}
+
+	sessCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(8 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				if sendWSFrame(conn, protocol.WSNodeTelemetry, a.CurrentRegistration()) != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		var frame protocol.WSFrame
+		if err := conn.ReadJSON(&frame); err != nil {
+			return err
+		}
+		switch frame.Type {
+		case protocol.WSHubJobAssign:
+			var job protocol.JobRecord
+			if json.Unmarshal(frame.Data, &job) == nil {
+				go a.executeAssignedJob(sessCtx, conn, job)
+			}
+		case protocol.WSHubNodeControl:
+			var ctrl protocol.NodeControlPayload
+			if json.Unmarshal(frame.Data, &ctrl) == nil {
+				a.applyNodeControl(ctrl)
+				_ = sendWSFrame(conn, protocol.WSNodeTelemetry, a.CurrentRegistration())
+			}
+		}
+	}
+}
+
+func (a *Agent) applyNodeControl(ctrl protocol.NodeControlPayload) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch ctrl.Action {
+	case "free_vram":
+		a.slot.ResidentEngine = worker.EngineIdle
+		a.slot.VRAMFreeMB = a.slot.VRAMTotalMB
+	case "install_pack":
+		if ctrl.PackID != "" {
+			for _, pk := range protocol.StandardCapabilityPacks() {
+				if pk.ID == ctrl.PackID {
+					a.cfg.InstalledPacks = appendUniqueStr(a.cfg.InstalledPacks, pk.ID)
+					for _, c := range pk.ProvidesCaps {
+						a.cfg.Capabilities = appendUniqueStr(a.cfg.Capabilities, c)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *Agent) executeAssignedJob(ctx context.Context, conn *ws.Conn, job protocol.JobRecord) {
+	a.execMu.Lock()
+	defer a.execMu.Unlock()
+
+	targetEng := packs.EngineForScene(job.Scene)
+	a.mu.Lock()
+	_, err := a.slot.Acquire(job.JobID, targetEng, job.MinVRAMMB)
+	a.mu.Unlock()
+	if err != nil {
+		_ = sendWSFrame(conn, protocol.WSNodeJobFailed, protocol.JobFailedPayload{
+			JobID: job.JobID, NodeID: a.NodeID, ErrorMsg: err.Error(),
+		})
+		return
+	}
+	defer func() {
+		a.mu.Lock()
+		a.slot.Release(job.JobID)
+		a.mu.Unlock()
+	}()
+
+	res, err := a.runner.Execute(ctx, job, func(pct int, cmd string) {
+		_ = sendWSFrame(conn, protocol.WSNodeJobProgress, protocol.JobProgressPayload{
+			JobID: job.JobID, NodeID: a.NodeID, ProgressPct: pct, Command: cmd,
+		})
+	})
+	if err != nil {
+		_ = sendWSFrame(conn, protocol.WSNodeJobFailed, protocol.JobFailedPayload{
+			JobID: job.JobID, NodeID: a.NodeID, ErrorMsg: err.Error(),
+		})
+		return
+	}
+
+	rawEntry, err := a.seeder.IndexFile(res.OutputPath, "media")
+	if err != nil {
+		_ = sendWSFrame(conn, protocol.WSNodeJobFailed, protocol.JobFailedPayload{
+			JobID: job.JobID, NodeID: a.NodeID, ErrorMsg: err.Error(),
+		})
+		return
+	}
+
+	derivDir := filepath.Join(a.cfg.WorkDir, "derivatives")
+	bundle, _ := media.BuildDerivatives(ctx, res.OutputPath, derivDir)
+
+	donePayload := protocol.JobCompletePayload{
+		JobID:          job.JobID,
+		NodeID:         a.NodeID,
+		LogicalName:    res.LogicalName,
+		Command:        res.CompiledCmd,
+		Meta:           bundle.Meta,
+		ResolvedParams: res.ResolvedParams,
+		RawBlob: protocol.BlobAnnounceRequest{
+			NodeID: a.NodeID, Kind: "media", LogicalName: rawEntry.LogicalName, P2PEndpoint: a.cfg.P2PPublicURL, Manifest: rawEntry.Manifest,
+		},
+	}
+	if bundle.ThumbPath != "" {
+		if te, err := a.seeder.IndexFile(bundle.ThumbPath, "thumb"); err == nil {
+			donePayload.ThumbBlob = &protocol.BlobAnnounceRequest{
+				NodeID: a.NodeID, Kind: "thumb", LogicalName: te.LogicalName, P2PEndpoint: a.cfg.P2PPublicURL, Manifest: te.Manifest,
+			}
+		}
+	}
+	if bundle.ScrubPath != "" {
+		if se, err := a.seeder.IndexFile(bundle.ScrubPath, "scrub"); err == nil {
+			donePayload.ScrubBlob = &protocol.BlobAnnounceRequest{
+				NodeID: a.NodeID, Kind: "scrub", LogicalName: se.LogicalName, P2PEndpoint: a.cfg.P2PPublicURL, Manifest: se.Manifest,
+			}
+		}
+	}
+	_ = sendWSFrame(conn, protocol.WSNodeJobComplete, donePayload)
+}
+
+func sendWSFrame(conn *ws.Conn, eventType string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return conn.WriteJSON(protocol.WSFrame{
+		Type: eventType,
+		TS:   time.Now().UTC().UnixMilli(),
+		Data: raw,
+	})
 }
 
 func (a *Agent) postJSON(ctx context.Context, path string, body any, out any) error {
@@ -218,4 +487,13 @@ func normalizeHubURL(raw string) string {
 		s = "http://" + s
 	}
 	return s
+}
+
+func appendUniqueStr(slice []string, item string) []string {
+	for _, x := range slice {
+		if x == item {
+			return slice
+		}
+	}
+	return append(slice, item)
 }
