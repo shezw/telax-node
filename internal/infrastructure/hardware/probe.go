@@ -1,6 +1,6 @@
 /*
    telax-node
-   internal/infrastructure/hardware/probe.go    2026-12-31
+   internal/infrastructure/hardware/probe.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
@@ -12,11 +12,12 @@
    @email   : hello@shezw.com
 */
 
-// Package hardware probes physical NVIDIA CUDA or Apple Silicon Metal accelerators without CGO.
+// Package hardware probes physical NVIDIA CUDA or Apple Silicon Metal accelerators and default compute metrics without CGO.
 package hardware
 
 import (
 	"context"
+	"math"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -87,4 +88,81 @@ func ProbeGPUs(parent context.Context) []protocol.GPUDevice {
 		VRAMFreeMB:   16384,
 		ActiveEngine: "idle",
 	}}
+}
+
+// ProbeDefaultMetrics synthesizes baseline compute types and quantitative metrics for a worker node.
+func ProbeDefaultMetrics(parent context.Context, gpus []protocol.GPUDevice, workPath string) protocol.ComputeMetrics {
+	if len(gpus) == 0 {
+		gpus = ProbeGPUs(parent)
+	}
+	backend := gpus[0].Backend
+	var vramMB int64
+	for _, g := range gpus {
+		vramMB += g.VRAMTotalMB
+	}
+	fp16 := 28.5
+	switch backend {
+	case "cuda":
+		fp16 = math.Round((float64(vramMB)/1024.0)*2.75*10) / 10
+	case "mps":
+		fp16 = math.Round((float64(vramMB)/1024.0)*1.15*10) / 10
+	default:
+		fp16 = 8.4
+	}
+	if fp16 < 4.0 {
+		fp16 = 4.0
+	}
+	int8 := math.Round(fp16*2.0*10) / 10
+	cores := runtime.NumCPU()
+	if cores <= 0 {
+		cores = 8
+	}
+	ramMB := vramMB
+	if backend == "cuda" {
+		ramMB = 32768
+	}
+	diskGB := probeDiskFreeGB(parent, workPath)
+	computeTypes := []string{backend + "_accel", "video_dit", "image_diffusion", "media_transcode", "p2p_storage"}
+	score := int(fp16*25) + int(vramMB/128) + cores*12
+
+	return protocol.ComputeMetrics{
+		ComputeTypes:      computeTypes,
+		PrimaryBackend:    backend,
+		FP16TFLOPS:        fp16,
+		INT8TOPS:          int8,
+		CPUCores:          cores,
+		RAMTotalMB:        ramMB,
+		DiskFreeGB:        diskGB,
+		BandwidthMbps:     1000,
+		MaxConcurrentJobs: 2,
+		ComputeScore:      score,
+	}
+}
+
+func probeDiskFreeGB(parent context.Context, path string) int64 {
+	if runtime.GOOS == "windows" {
+		return 256
+	}
+	if strings.TrimSpace(path) == "" {
+		path = "."
+	}
+	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "df", "-Pk", path).Output()
+	if err != nil {
+		return 256
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) < 2 {
+		return 256
+	}
+	fields := strings.Fields(lines[len(lines)-1])
+	if len(fields) < 4 {
+		return 256
+	}
+	availKB, err := strconv.ParseInt(fields[3], 10, 64)
+	if err != nil || availKB <= 0 {
+		return 256
+	}
+	return availKB / (1024 * 1024)
 }

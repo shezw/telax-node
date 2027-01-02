@@ -1,6 +1,6 @@
 /*
    telax-node
-   internal/application/node/agent.go    2026-12-31
+   internal/application/node/agent.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
@@ -12,7 +12,7 @@
    @email   : hello@shezw.com
 */
 
-// Package node coordinates pairing with TelaX Hub, duplex WebSocket job execution, L2 derivatives, and P2P seeding.
+// Package node coordinates pairing with TelaX Manager, compute/directory registration, WS job execution, and P2P seeding.
 package node
 
 import (
@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -43,6 +44,8 @@ import (
 type Config struct {
 	NodeName       string
 	WorkDir        string
+	InstallDir     string
+	DownloadDir    string
 	HubBaseURL     string
 	P2PPublicURL   string
 	ShareDir       string
@@ -50,10 +53,12 @@ type Config struct {
 	Capabilities   []string
 	InstalledPacks []string
 	GPUs           []protocol.GPUDevice
+	Metrics        protocol.ComputeMetrics
+	ResourceDirs   []protocol.NodeResourceDir
 	TelaBinary     string
 }
 
-// Agent manages Hub communication, per-GPU VRAM slots, pack execution, and local P2P seeding.
+// Agent manages Manager communication, compute metrics, resource directory ceilings, pack execution, and P2P seeding.
 type Agent struct {
 	mu          sync.Mutex
 	execMu      sync.Mutex
@@ -68,7 +73,7 @@ type Agent struct {
 	lastErr     string
 }
 
-// NewAgent initializes a worker Agent with hardware probing, pack runner, and 16 MiB P2P seeder.
+// NewAgent initializes a worker Agent with hardware probing, compute metrics, resource dirs, and P2P seeder.
 func NewAgent(cfg Config, seeder *p2p.Seeder) *Agent {
 	if len(cfg.Capabilities) == 0 {
 		cfg.Capabilities = []string{"tela_h3_video", "tela_h3_image", "mesh3d_hy3d", "moss_tts", "video_merge", "lmstudio_llm"}
@@ -81,6 +86,20 @@ func NewAgent(cfg Config, seeder *p2p.Seeder) *Agent {
 	}
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = "./telax_node_work"
+	}
+	if cfg.InstallDir == "" {
+		cfg.InstallDir = filepath.Join(cfg.WorkDir, "install")
+	}
+	if cfg.DownloadDir == "" {
+		cfg.DownloadDir = filepath.Join(cfg.WorkDir, "downloads")
+	}
+	_ = os.MkdirAll(cfg.InstallDir, 0o755)
+	_ = os.MkdirAll(cfg.DownloadDir, 0o755)
+	if len(cfg.Metrics.ComputeTypes) == 0 && cfg.Metrics.FP16TFLOPS <= 0 {
+		cfg.Metrics = hardware.ProbeDefaultMetrics(context.Background(), cfg.GPUs, cfg.DownloadDir)
+	}
+	if seeder != nil && len(cfg.ResourceDirs) > 0 {
+		cfg.ResourceDirs = seeder.SyncResourceDirs(cfg.ResourceDirs)
 	}
 	g0 := cfg.GPUs[0]
 	return &Agent{
@@ -105,7 +124,7 @@ func (a *Agent) LiveStatus() (hubURL, nodeID string, wsOnline bool, lastErr stri
 	return a.cfg.HubBaseURL, a.NodeID, a.wsConnected, a.lastErr, a.cfg.ShareDir
 }
 
-// Reconfigure updates Hub endpoint, credentials, display name, and shared directory dynamically from the GUI.
+// Reconfigure updates Manager endpoint, credentials, display name, and primary shared directory dynamically.
 func (a *Agent) Reconfigure(hubURL, nodeID, token, nodeName, shareDir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -121,10 +140,81 @@ func (a *Agent) Reconfigure(hubURL, nodeID, token, nodeName, shareDir string) {
 	a.lastErr = ""
 }
 
-// CurrentRegistration builds the node's live capability and GPU residency snapshot.
+// UpdateProfile updates the node's registered compute types, quantitative metrics, install/download paths, and resource directory ceilings.
+func (a *Agent) UpdateProfile(
+	nodeName, installDir, downloadDir string,
+	quotaGB int64,
+	caps []string,
+	gpus []protocol.GPUDevice,
+	metrics protocol.ComputeMetrics,
+	dirs []protocol.NodeResourceDir,
+) protocol.NodeRegistration {
+	a.mu.Lock()
+	if strings.TrimSpace(nodeName) != "" {
+		a.cfg.NodeName = strings.TrimSpace(nodeName)
+	}
+	if strings.TrimSpace(installDir) != "" {
+		a.cfg.InstallDir = strings.TrimSpace(installDir)
+		_ = os.MkdirAll(a.cfg.InstallDir, 0o755)
+	}
+	if strings.TrimSpace(downloadDir) != "" {
+		a.cfg.DownloadDir = strings.TrimSpace(downloadDir)
+		_ = os.MkdirAll(a.cfg.DownloadDir, 0o755)
+	}
+	if quotaGB > 0 {
+		a.cfg.SeedingQuotaGB = quotaGB
+	}
+	if len(caps) > 0 {
+		a.cfg.Capabilities = append([]string(nil), caps...)
+	}
+	if len(gpus) > 0 {
+		a.cfg.GPUs = append([]protocol.GPUDevice(nil), gpus...)
+		a.slot.Name = gpus[0].Name
+		a.slot.VRAMTotalMB = gpus[0].VRAMTotalMB
+		if a.slot.ResidentEngine == worker.EngineIdle || a.slot.VRAMFreeMB > gpus[0].VRAMTotalMB {
+			a.slot.VRAMFreeMB = gpus[0].VRAMTotalMB
+		}
+	}
+	if len(metrics.ComputeTypes) > 0 || metrics.FP16TFLOPS > 0 {
+		a.cfg.Metrics = metrics
+	}
+	if dirs != nil {
+		if a.seeder != nil {
+			a.cfg.ResourceDirs = a.seeder.SyncResourceDirs(dirs)
+		} else {
+			a.cfg.ResourceDirs = append([]protocol.NodeResourceDir(nil), dirs...)
+		}
+	}
+	a.mu.Unlock()
+	return a.CurrentRegistration()
+}
+
+// PushHeartbeat immediately reports the node's updated compute metrics and resource directory ceilings to TelaX Manager.
+func (a *Agent) PushHeartbeat(ctx context.Context) error {
+	a.mu.Lock()
+	hubURL := a.cfg.HubBaseURL
+	nodeID := a.NodeID
+	a.mu.Unlock()
+	if strings.TrimSpace(hubURL) == "" || strings.TrimSpace(nodeID) == "" {
+		return nil
+	}
+	reg := a.CurrentRegistration()
+	var ack map[string]any
+	return a.postJSON(ctx, "/api/v1/nodes/heartbeat", reg, &ack)
+}
+
+// CurrentRegistration builds the node's live capability, compute metric, directory, and GPU residency snapshot.
 func (a *Agent) CurrentRegistration() protocol.NodeRegistration {
+	var syncedDirs []protocol.NodeResourceDir
+	if a.seeder != nil {
+		syncedDirs = a.seeder.ResourceDirsSnapshot()
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if len(syncedDirs) > 0 {
+		a.cfg.ResourceDirs = syncedDirs
+	}
 	osName, archName := platform.NormalizeGoRuntime(runtime.GOOS, runtime.GOARCH)
 	gpus := make([]protocol.GPUDevice, len(a.cfg.GPUs))
 	copy(gpus, a.cfg.GPUs)
@@ -132,21 +222,28 @@ func (a *Agent) CurrentRegistration() protocol.NodeRegistration {
 		gpus[0].ActiveEngine = string(a.slot.ResidentEngine)
 		gpus[0].VRAMFreeMB = a.slot.VRAMFreeMB
 	}
+	dirsCopy := make([]protocol.NodeResourceDir, len(a.cfg.ResourceDirs))
+	copy(dirsCopy, a.cfg.ResourceDirs)
+
 	return protocol.NodeRegistration{
 		NodeID:         a.NodeID,
 		Name:           a.cfg.NodeName,
 		OS:             osName,
 		Arch:           archName,
 		P2PEndpoint:    a.cfg.P2PPublicURL,
+		InstallDir:     a.cfg.InstallDir,
+		DownloadDir:    a.cfg.DownloadDir,
 		SeedingEnabled: true,
 		SeedingQuotaGB: a.cfg.SeedingQuotaGB,
 		Capabilities:   append([]string(nil), a.cfg.Capabilities...),
 		InstalledPacks: append([]string(nil), a.cfg.InstalledPacks...),
 		GPUs:           gpus,
+		Metrics:        a.cfg.Metrics,
+		ResourceDirs:   dirsCopy,
 	}
 }
 
-// PairWithPIN exchanges a 6-digit invite PIN with TelaX Hub and registers this node's capabilities.
+// PairWithPIN exchanges a 6-digit invite PIN with TelaX Manager and registers this node's full profile.
 func (a *Agent) PairWithPIN(ctx context.Context, pin string, certThumbprint string) (protocol.PairExchangeResponse, error) {
 	reg := a.CurrentRegistration()
 	reqBody := protocol.PairExchangeRequest{
@@ -169,30 +266,55 @@ func (a *Agent) PairWithPIN(ctx context.Context, pin string, certThumbprint stri
 	return resp, nil
 }
 
-// ScanAndAnnounceShares indexes files in ShareDir (generating L2 WebP derivatives for media) and announces them to Hub.
+// ScanAndAnnounceShares indexes files across all enabled ResourceDirs (plus ShareDir) and announces them to Manager.
 func (a *Agent) ScanAndAnnounceShares(ctx context.Context) (int, error) {
-	if a.cfg.ShareDir == "" {
-		return 0, nil
+	reg := a.CurrentRegistration()
+	scanPaths := make([]string, 0, len(reg.ResourceDirs)+1)
+	seen := map[string]bool{}
+	for _, d := range reg.ResourceDirs {
+		if d.Enabled && d.MaxPermission.Allows(protocol.PermUse) && d.Path != "" && !seen[d.Path] {
+			seen[d.Path] = true
+			scanPaths = append(scanPaths, d.Path)
+		}
+	}
+	if a.cfg.ShareDir != "" && !seen[a.cfg.ShareDir] {
+		scanPaths = append(scanPaths, a.cfg.ShareDir)
 	}
 	count := 0
-	w := watcher.New(a.cfg.ShareDir, 5*time.Second)
-	err := w.ScanOnce(ctx, func(c context.Context, fullPath string) {
-		if a.indexAndAnnounceSingleFile(c, fullPath) == nil {
-			count++
+	var lastErr error
+	for _, dirPath := range scanPaths {
+		w := watcher.New(dirPath, 5*time.Second)
+		if err := w.ScanOnce(ctx, func(c context.Context, fullPath string) {
+			if a.indexAndAnnounceSingleFile(c, fullPath) == nil {
+				count++
+			}
+		}); err != nil {
+			lastErr = err
 		}
-	})
-	return count, err
+	}
+	return count, lastErr
 }
 
-// StartShareWatcher runs continuous incremental FSWatcher monitoring on ShareDir.
+// StartShareWatcher runs continuous incremental FSWatcher monitoring on ShareDir and enabled ResourceDirs.
 func (a *Agent) StartShareWatcher(ctx context.Context) {
-	if a.cfg.ShareDir == "" {
-		return
+	reg := a.CurrentRegistration()
+	seen := map[string]bool{}
+	for _, d := range reg.ResourceDirs {
+		if d.Enabled && d.MaxPermission.Allows(protocol.PermUse) && d.Path != "" && !seen[d.Path] {
+			seen[d.Path] = true
+			dp := d.Path
+			w := watcher.New(dp, 4*time.Second)
+			go w.Run(ctx, func(c context.Context, fullPath string) {
+				_ = a.indexAndAnnounceSingleFile(c, fullPath)
+			})
+		}
 	}
-	w := watcher.New(a.cfg.ShareDir, 4*time.Second)
-	go w.Run(ctx, func(c context.Context, fullPath string) {
-		_ = a.indexAndAnnounceSingleFile(c, fullPath)
-	})
+	if a.cfg.ShareDir != "" && !seen[a.cfg.ShareDir] {
+		w := watcher.New(a.cfg.ShareDir, 4*time.Second)
+		go w.Run(ctx, func(c context.Context, fullPath string) {
+			_ = a.indexAndAnnounceSingleFile(c, fullPath)
+		})
+	}
 }
 
 func (a *Agent) indexAndAnnounceSingleFile(ctx context.Context, fullPath string) error {
@@ -251,8 +373,13 @@ func (a *Agent) indexAndAnnounceSingleFile(ctx context.Context, fullPath string)
 	return nil
 }
 
-// FetchSharedBlob queries Hub for online peer seeders, pulls 16 MiB chunks concurrently, and becomes a new seeder.
+// FetchSharedBlob queries Manager for online peer seeders, pulls 16 MiB chunks into DownloadDir (or destDir), and becomes a seeder.
 func (a *Agent) FetchSharedBlob(ctx context.Context, sha256Hex, destDir string) (string, error) {
+	if strings.TrimSpace(destDir) == "" {
+		a.mu.Lock()
+		destDir = a.cfg.DownloadDir
+		a.mu.Unlock()
+	}
 	var loc protocol.BlobLocateResponse
 	if err := a.getJSON(ctx, "/api/v1/p2p/locate/"+sha256Hex, &loc); err != nil {
 		return "", err
@@ -506,7 +633,7 @@ func (a *Agent) getJSON(ctx context.Context, path string, out any) error {
 func (a *Agent) doEnvelope(req *http.Request, out any) error {
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return errs.Wrap(errs.CodeInternal, "hub http call failed", err)
+		return errs.Wrap(errs.CodeInternal, "manager http call failed", err)
 	}
 	defer resp.Body.Close()
 
@@ -514,13 +641,14 @@ func (a *Agent) doEnvelope(req *http.Request, out any) error {
 		Code      errs.Code       `json:"code"`
 		Msg       string          `json:"msg"`
 		RequestID string          `json:"request_id"`
+		Detail    map[string]any  `json:"detail"`
 		Data      json.RawMessage `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-		return errs.Wrap(errs.CodeInternal, fmt.Sprintf("decode hub HTTP %d response", resp.StatusCode), err)
+		return errs.Wrap(errs.CodeInternal, fmt.Sprintf("decode manager HTTP %d response", resp.StatusCode), err)
 	}
 	if env.Code != errs.CodeOK {
-		return errs.New(env.Code, env.Msg)
+		return errs.NewWithDetail(env.Code, env.Msg, env.Detail)
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {
